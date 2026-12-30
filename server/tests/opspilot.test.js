@@ -19,7 +19,12 @@ const Incident = require('../models/Incident');
 const Notification = require('../models/Notification');
 const { _resetDemoMode } = require('../controllers/demoController');
 const { runEscalationCheck } = require('../services/escalationService');
-const { ROLES } = require('../utils/constants');
+const {
+  createOrAttachIncidentFromAlert,
+  notifyAdmins,
+} = require('../services/incidentService');
+const logger = require('../utils/logger');
+const { ALERT_TYPES, ROLES } = require('../utils/constants');
 
 let mongoServer;
 let httpServer;
@@ -32,6 +37,16 @@ let engineerUser;
 let otherEngineerUser;
 let demoServiceId;
 let createdIncidentId;
+
+const createReliabilityTestAlert = (service, alertType, title) =>
+  Alert.create({
+    service: service._id,
+    alertType,
+    severity: 'P1',
+    title,
+    description: `${title} description`,
+    fingerprint: `${service._id}:${alertType}`,
+  });
 
 const detectLocalMongod = () => {
   if (process.env.MONGOMS_SYSTEM_BINARY && fs.existsSync(process.env.MONGOMS_SYSTEM_BINARY)) {
@@ -446,5 +461,107 @@ describe('4. Recommendations, Assignment, Transitions & Recovery Verification', 
       type: 'escalation',
     });
     expect(adminEscNotif).not.toBeNull();
+  });
+});
+
+describe('8. Incident reliability', () => {
+  test('handles concurrent incident creation without duplicates or duplicate admin notifications', async () => {
+    const service = await Service.create({
+      name: `Concurrent incident test ${Date.now()}`,
+      description: 'Concurrent incident reliability test',
+      url: 'http://127.0.0.1/concurrent',
+      environment: 'Production',
+    });
+    const firstAlert = await createReliabilityTestAlert(
+      service,
+      ALERT_TYPES.SERVICE_DOWN,
+      'Concurrent outage'
+    );
+    const secondAlert = await createReliabilityTestAlert(
+      service,
+      ALERT_TYPES.HTTP_ERROR,
+      'Concurrent HTTP failure'
+    );
+
+    const outcomes = await Promise.all([
+      createOrAttachIncidentFromAlert({ service, alert: firstAlert }),
+      createOrAttachIncidentFromAlert({ service, alert: secondAlert }),
+    ]);
+
+    const incidents = await Incident.find({
+      service: service._id,
+      isActive: true,
+    });
+    expect(incidents).toHaveLength(1);
+    expect(outcomes.filter((outcome) => outcome.created)).toHaveLength(1);
+
+    const notifications = await Notification.find({
+      incident: incidents[0]._id,
+      type: 'incident_created',
+    });
+    expect(notifications).toHaveLength(1);
+  });
+
+  test('keeps an incident when admin notification fails and logs the failure', async () => {
+    const service = await Service.create({
+      name: `Notification failure test ${Date.now()}`,
+      description: 'Notification failure reliability test',
+      url: 'http://127.0.0.1/notification-failure',
+      environment: 'Production',
+    });
+    const alert = await createReliabilityTestAlert(
+      service,
+      ALERT_TYPES.SERVICE_DOWN,
+      'Notification failure outage'
+    );
+    const insertManySpy = jest
+      .spyOn(Notification, 'insertMany')
+      .mockRejectedValueOnce(new Error('notification unavailable'));
+    const loggerSpy = jest.spyOn(logger, 'error').mockImplementation(() => {});
+
+    try {
+      const outcome = await createOrAttachIncidentFromAlert({ service, alert });
+
+      expect(outcome.created).toBe(true);
+      expect(await Incident.findById(outcome.incident._id)).not.toBeNull();
+      expect(loggerSpy).toHaveBeenCalledWith(
+        'Failed to notify admins about new incident',
+        expect.objectContaining({
+          incidentId: String(outcome.incident._id),
+          message: 'notification unavailable',
+        })
+      );
+    } finally {
+      insertManySpy.mockRestore();
+      loggerSpy.mockRestore();
+    }
+  });
+
+  test('does not recreate incident-created notifications on repeated helper calls', async () => {
+    const service = await Service.create({
+      name: `Notification dedupe test ${Date.now()}`,
+      description: 'Notification dedupe reliability test',
+      url: 'http://127.0.0.1/notification-dedupe',
+      environment: 'Production',
+    });
+    const alert = await createReliabilityTestAlert(
+      service,
+      ALERT_TYPES.SERVICE_DOWN,
+      'Notification dedupe outage'
+    );
+    const outcome = await createOrAttachIncidentFromAlert({ service, alert });
+
+    await notifyAdmins({
+      type: 'incident_created',
+      title: `New ${outcome.incident.severity} Incident: ${outcome.incident.incidentId}`,
+      message: `${service.name}: ${outcome.incident.title}`,
+      incidentId: outcome.incident._id,
+    });
+
+    const notifications = await Notification.find({
+      incident: outcome.incident._id,
+      type: 'incident_created',
+    });
+    expect(notifications).toHaveLength(1);
   });
 });

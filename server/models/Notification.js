@@ -40,5 +40,15 @@ const notificationSchema = new mongoose.Schema(
 );
 
 notificationSchema.index({ recipient: 1, read: 1, createdAt: -1 });
+notificationSchema.index(
+  { recipient: 1, type: 1, incident: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      type: 'incident_created',
+      incident: { $type: 'objectId' },
+    },
+  }
+);
 
 module.exports = mongoose.model('Notification', notificationSchema);

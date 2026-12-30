@@ -3,6 +3,7 @@ const IncidentEvent = require('../models/IncidentEvent');
 const Notification = require('../models/Notification');
 const User = require('../models/User');
 const { rankEngineersForService } = require('./recommendationService');
+const logger = require('../utils/logger');
 const {
   ALERT_TYPES,
   INCIDENT_STATUS,
@@ -42,15 +43,30 @@ const logIncidentEvent = async ({ incidentId, actor, action, details = '', metad
 const notifyAdmins = async ({ type, title, message, incidentId }) => {
   const admins = await User.find({ role: ROLES.ADMIN, active: true }).select('_id');
   if (!admins.length) return;
-  await Notification.insertMany(
-    admins.map((admin) => ({
+
+  let existingRecipients = new Set();
+  if (type === 'incident_created' && incidentId) {
+    const existing = await Notification.find({
+      recipient: { $in: admins.map((admin) => admin._id) },
+      type,
+      incident: incidentId,
+    }).select('recipient');
+    existingRecipients = new Set(existing.map((notification) => String(notification.recipient)));
+  }
+
+  const notifications = admins
+    .filter((admin) => !existingRecipients.has(String(admin._id)))
+    .map((admin) => ({
       recipient: admin._id,
       type,
       title,
       message,
       incident: incidentId || null,
-    }))
-  );
+    }));
+
+  if (notifications.length) {
+    await Notification.insertMany(notifications);
+  }
 };
 
 /**
@@ -81,8 +97,10 @@ const createOrAttachIncidentFromAlert = async ({ service, alert }) => {
   if (existing) {
     const alertIdStr = String(alert._id);
     if (!existing.relatedAlerts.some((id) => String(id) === alertIdStr)) {
-      existing.relatedAlerts.push(alert._id);
-      await existing.save();
+      await Incident.updateOne(
+        { _id: existing._id },
+        { $addToSet: { relatedAlerts: alert._id } }
+      );
       await logIncidentEvent({
         incidentId: existing._id,
         actor: null,
@@ -107,39 +125,54 @@ const createOrAttachIncidentFromAlert = async ({ service, alert }) => {
     : `High latency detected on ${service.name}`;
 
   let incident;
-  try {
-    incident = await Incident.create({
-      incidentId,
-      title,
-      description: alert.description,
-      service: service._id,
-      severity: alert.severity,
-      status: INCIDENT_STATUS.OPEN,
-      fingerprint,
-      recommendedEngineer: topRecommendation ? topRecommendation.engineer._id : null,
-      recommendationScore: topRecommendation ? topRecommendation.score : null,
-      recommendationReasons: topRecommendation ? topRecommendation.reasons : [],
-      relatedAlerts: [alert._id],
-    });
-  } catch (err) {
-    // Handle concurrent creation hitting the partial unique index gracefully
-    if (err.code === 11000) {
-      existing = await Incident.findOne({
+  let createdIncidentId = incidentId;
+  let attempts = 0;
+
+  while (!incident && attempts < 3) {
+    attempts += 1;
+    try {
+      incident = await Incident.create({
+        incidentId: createdIncidentId,
+        title,
+        description: alert.description,
         service: service._id,
+        severity: alert.severity,
+        status: INCIDENT_STATUS.OPEN,
         fingerprint,
-        status: { $in: ACTIVE_INCIDENT_STATUSES },
+        recommendedEngineer: topRecommendation ? topRecommendation.engineer._id : null,
+        recommendationScore: topRecommendation ? topRecommendation.score : null,
+        recommendationReasons: topRecommendation ? topRecommendation.reasons : [],
+        relatedAlerts: [alert._id],
       });
-      if (existing) {
-        if (!existing.relatedAlerts.some((id) => String(id) === String(alert._id))) {
-          existing.relatedAlerts.push(alert._id);
-          await existing.save();
-        }
-        alert.incident = existing._id;
-        await alert.save();
-        return { incident: existing, created: false };
+    } catch (err) {
+      if (err.code === 11000 && err.keyPattern?.incidentId) {
+        createdIncidentId = await generateIncidentId();
+        continue;
       }
+
+      // Handle concurrent creation hitting the partial unique index gracefully
+      if (err.code === 11000) {
+        existing = await Incident.findOne({
+          service: service._id,
+          fingerprint,
+          status: { $in: ACTIVE_INCIDENT_STATUSES },
+        });
+        if (existing) {
+          await Incident.updateOne(
+            { _id: existing._id },
+            { $addToSet: { relatedAlerts: alert._id } }
+          );
+          alert.incident = existing._id;
+          await alert.save();
+          return { incident: existing, created: false };
+        }
+      }
+      throw err;
     }
-    throw err;
+  }
+
+  if (!incident) {
+    throw new Error('Unable to allocate a unique incident ID');
   }
 
   alert.incident = incident._id;
@@ -166,12 +199,19 @@ const createOrAttachIncidentFromAlert = async ({ service, alert }) => {
     });
   }
 
-  await notifyAdmins({
-    type: 'incident_created',
-    title: `New ${incident.severity} Incident: ${incident.incidentId}`,
-    message: `${service.name}: ${incident.title}`,
-    incidentId: incident._id,
-  });
+  try {
+    await notifyAdmins({
+      type: 'incident_created',
+      title: `New ${incident.severity} Incident: ${incident.incidentId}`,
+      message: `${service.name}: ${incident.title}`,
+      incidentId: incident._id,
+    });
+  } catch (err) {
+    logger.error('Failed to notify admins about new incident', {
+      incidentId: String(incident._id),
+      message: err.message,
+    });
+  }
 
   return { incident, created: true };
 };
