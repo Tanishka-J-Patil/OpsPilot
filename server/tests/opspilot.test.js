@@ -185,6 +185,113 @@ describe('1. Authentication & Role-Based Access Control', () => {
       .send(payload);
     expect(engRes.status).toBe(403);
   });
+
+  test('blocks an admin from promoting another user to admin', async () => {
+    const res = await request(app)
+      .patch(`/api/users/${engineerUser._id}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ role: ROLES.ADMIN });
+
+    expect(res.status).toBe(403);
+    expect(res.body.success).toBe(false);
+    expect(res.body.message).toContain('Admin role assignment');
+
+    const unchanged = await User.findById(engineerUser._id);
+    expect(unchanged.role).toBe(ROLES.ENGINEER);
+  });
+
+  test('blocks an admin from creating another admin', async () => {
+    const res = await request(app)
+      .post('/api/users')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        name: 'Unauthorized Admin',
+        email: 'unauthorized-admin@test.dev',
+        password: 'Password@123',
+        role: ROLES.ADMIN,
+      });
+
+    expect(res.status).toBe(403);
+    expect(res.body.success).toBe(false);
+    expect(res.body.message).toContain('Admin role assignment');
+
+    const created = await User.findOne({ email: 'unauthorized-admin@test.dev' });
+    expect(created).toBeNull();
+  });
+
+  test('blocks an admin from removing their own admin role', async () => {
+    const admin = await User.findOne({ email: 'admin@test.dev' });
+    const res = await request(app)
+      .patch(`/api/users/${admin._id}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ role: ROLES.ENGINEER });
+
+    expect(res.status).toBe(403);
+    expect(res.body.success).toBe(false);
+    expect(res.body.message).toContain('own admin role');
+
+    const unchanged = await User.findById(admin._id);
+    expect(unchanged.role).toBe(ROLES.ADMIN);
+  });
+
+  test('blocks deactivation of the last active admin', async () => {
+    const admin = await User.findOne({ email: 'admin@test.dev' });
+    const updateRes = await request(app)
+      .patch(`/api/users/${admin._id}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ active: false });
+
+    expect(updateRes.status).toBe(409);
+    expect(updateRes.body.success).toBe(false);
+    expect(updateRes.body.message).toContain('last active admin');
+
+    const deleteRes = await request(app)
+      .delete(`/api/users/${admin._id}`)
+      .set('Authorization', `Bearer ${adminToken}`);
+
+    expect(deleteRes.status).toBe(400);
+    expect(deleteRes.body.success).toBe(false);
+    expect(deleteRes.body.message).toContain('own account');
+
+    const unchanged = await User.findById(admin._id);
+    expect(unchanged.active).toBe(true);
+  });
+
+  test('serializes concurrent admin deactivation requests', async () => {
+    const temporaryAdmins = await User.create([
+      {
+        name: 'Temporary Admin One',
+        email: 'temporary-admin-one@test.dev',
+        password: 'Password@123',
+        role: ROLES.ADMIN,
+      },
+      {
+        name: 'Temporary Admin Two',
+        email: 'temporary-admin-two@test.dev',
+        password: 'Password@123',
+        role: ROLES.ADMIN,
+      },
+    ]);
+
+    try {
+      const responses = await Promise.all(
+        temporaryAdmins.map((admin) =>
+          request(app)
+            .patch(`/api/users/${admin._id}`)
+            .set('Authorization', `Bearer ${adminToken}`)
+            .send({ active: false })
+        )
+      );
+
+      expect(responses.every((res) => res.status === 200)).toBe(true);
+      const remainingAdmins = await User.countDocuments({ role: ROLES.ADMIN, active: true });
+      expect(remainingAdmins).toBe(1);
+    } finally {
+      await User.deleteMany({
+        email: { $in: ['temporary-admin-one@test.dev', 'temporary-admin-two@test.dev'] },
+      });
+    }
+  });
 });
 
 describe('2. Service Registry & SSRF Validation', () => {

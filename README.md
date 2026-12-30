@@ -65,7 +65,7 @@ OpsPilot provides a single platform backed by MongoDB that:
 ## System Architecture
 
 ```
-React + Vite Client (localhost:5173)
+React + Vite Client (localhost:5177)
         │  REST API + JWT Bearer Token
         ▼
 Express.js Backend (localhost:5000)
@@ -160,7 +160,7 @@ PORT=5000
 NODE_ENV=development
 MONGODB_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/opspilot?retryWrites=true&w=majority
 JWT_SECRET=<generate-a-strong-random-string-min-32-chars>
-CLIENT_URL=http://localhost:5173
+CLIENT_URL=http://localhost:5177
 MONITOR_INTERVAL=60
 ESCALATION_INTERVAL=60
 ESCALATION_TIMEOUT_MINUTES=15
@@ -188,7 +188,7 @@ npm --prefix server run dev
 npm --prefix client run dev
 ```
 
-Open `http://localhost:5173`.
+Open `http://localhost:5177`.
 
 ---
 
@@ -255,7 +255,7 @@ See [docs/testing.md](docs/testing.md) for the test checklist and latest verific
 
 ---
 
-## Screenshots
+<!-- ## Screenshots
 
 *Add genuine screenshots captured from your running local instance before submitting:*
 - Login Page
@@ -265,7 +265,7 @@ See [docs/testing.md](docs/testing.md) for the test checklist and latest verific
 - Incident Details (Recommendation, Timeline & Recovery Verification)
 - Analytics & Postmortems
 
----
+--- -->
 
 ## Limitations
 
@@ -285,5 +285,7 @@ See [docs/testing.md](docs/testing.md) for the test checklist and latest verific
 
 ## AI Development Tools
 
-- Antigravity was used as the primary implementation assistant during scaffolding, coding, and testing.
-- Required Frigga **Code0** VS Code extension activities should be performed and logged independently by the candidate in [docs/code0-activity-log.md](docs/code0-activity-log.md).
+- ChatGPT: development guidance, debugging and code explanations.
+- GitHub Copilot: selected code improvements and reliability fixes.
+- Code0: architecture, validation, latency and RBAC reviews.
+- Actual Code0 activities are documented in [docs/code0-activity-log.md](docs/code0-activity-log.md).
